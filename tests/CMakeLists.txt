@@ -52,3 +52,13 @@ target_link_libraries(test_edge_cases PRIVATE backport doctest::doctest)
 target_compile_definitions(test_edge_cases PRIVATE MOVE_ONLY_FUNCTION_CUSTOM_IMPL)
 target_compile_features(test_edge_cases PRIVATE cxx_std_20)
 add_test(NAME test_edge_cases COMMAND test_edge_cases)
+
+# Consumer integration test: install + find_package(backport)
+set(BACKPORT_TOP_BINARY_DIR "${CMAKE_BINARY_DIR}")
+add_test(
+  NAME consumer_package_test
+  COMMAND ${CMAKE_COMMAND}
+          -Dbackport_BINARY_DIR=${BACKPORT_TOP_BINARY_DIR}
+          -Dbackport_SOURCE_DIR=${CMAKE_SOURCE_DIR}
+          -P ${CMAKE_CURRENT_SOURCE_DIR}/consumer/run_consumer.cmake
+)

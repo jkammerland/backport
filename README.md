@@ -24,7 +24,7 @@ include(FetchContent)
 FetchContent_Declare(
     backport
     GIT_REPOSITORY https://github.com/jkammerland/backport.git
-    GIT_TAG v1.0.6 # or branch/commit
+    GIT_TAG v1.0.7 # or branch/commit
 )
 FetchContent_MakeAvailable(backport)
 
@@ -36,6 +36,10 @@ target_compile_features(my_target PRIVATE cxx_std_20) # or any other version you
 # set_property(TARGET my_target PROPERTY CXX_STANDARD 11)
 # set_property(TARGET my_target PROPERTY CXX_STANDARD_REQUIRED ON)
 # set_property(TARGET my_target PROPERTY CXX_EXTENSIONS OFF)
+
+# Package manager friendly flags
+# -Dbackport_USE_SYSTEM_EXPECTED=ON (default) makes CMake use a packaged tl-expected (vcpkg/Conan/system).
+# -Dbackport_ALLOW_EXPECTED_DOWNLOAD=ON lets CMake fetch tl-expected with CPM if it is not installed (default OFF).
 ```
 
 ## How to Use
