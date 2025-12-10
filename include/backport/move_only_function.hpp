@@ -18,7 +18,7 @@ template <typename Signature> using move_only_function = std::move_only_function
 
 #else
 
-// Custom implementation for pre-C++23
+    // Custom implementation for pre-C++23
 
 // Primary template
 template <typename Signature> class move_only_function;
@@ -59,12 +59,13 @@ template <typename R, typename... Args> class move_only_function<R(Args...)> {
         }
         
         void move_to(void* dst) override {
-            // For heap callables, we just move the pointer, not the object
-            new (dst) heap_callable_impl(std::move(*this));
+            // Transfer pointer ownership without copying the underlying object.
+            // Caller must treat the destination as a plain pointer slot (not inline storage).
+            *reinterpret_cast<heap_callable_impl**>(dst) = this;
         }
         
         void destroy() noexcept override {
-            // Heap callables are destroyed via delete
+            delete this;
         }
     };
     
@@ -90,26 +91,19 @@ template <typename R, typename... Args> class move_only_function<R(Args...)> {
     };
 
     // Storage for the callable - either inline buffer or heap pointer
-    union storage_t {
-        // Aligned buffer for small object optimization
+    struct storage_t {
         alignas(buffer_align) std::byte buffer[buffer_size];
-        // Pointer for heap-allocated objects (not used directly, just for size)
-        void* ptr;
-        
-        storage_t() noexcept : ptr(nullptr) {}
-        ~storage_t() noexcept {}
-    } storage;
+    } storage{};
     
     // Pointer to the vtable - nullptr means empty
     // Points to storage.buffer for inline objects, or heap for large objects  
     callable_base* callable = nullptr;
+
+    // Flag tracking whether the callable currently lives in the inline buffer
+    bool inline_storage = false;
     
     // Helper to check if object is stored inline
-    bool is_inline() const noexcept {
-        return callable && 
-               reinterpret_cast<const std::byte*>(callable) >= storage.buffer &&
-               reinterpret_cast<const std::byte*>(callable) < storage.buffer + buffer_size;
-    }
+    bool is_inline() const noexcept { return inline_storage; }
     
     // Helper to determine if a type can use SOO
     template <typename Callable>
@@ -122,12 +116,13 @@ template <typename R, typename... Args> class move_only_function<R(Args...)> {
     // Clean up current callable
     void reset() noexcept {
         if (callable) {
-            if (is_inline()) {
+            if (inline_storage) {
                 callable->destroy();
             } else {
                 delete callable;
             }
             callable = nullptr;
+            inline_storage = false;
         }
     }
 
@@ -137,19 +132,19 @@ template <typename R, typename... Args> class move_only_function<R(Args...)> {
     move_only_function(std::nullptr_t) noexcept : move_only_function() {}
 
     move_only_function(move_only_function &&other) noexcept : storage{} {
+        inline_storage = other.inline_storage;
         if (other.callable) {
-            if (other.is_inline()) {
+            if (other.inline_storage) {
                 // Move inline object to our buffer
                 other.callable->move_to(storage.buffer);
                 callable = reinterpret_cast<callable_base*>(storage.buffer);
-                // Clear the source
                 other.callable->destroy();
-                other.callable = nullptr;
             } else {
                 // Transfer heap pointer ownership
                 callable = other.callable;
-                other.callable = nullptr;
             }
+            other.callable = nullptr;
+            other.inline_storage = false;
         }
     }
 
@@ -159,15 +154,33 @@ template <typename R, typename... Args> class move_only_function<R(Args...)> {
     move_only_function(F &&f)
         requires(!std::is_same_v<std::decay_t<F>, move_only_function> && std::is_invocable_r_v<R, F, Args...>)
     {
+        static_assert(buffer_size == sizeof(void*) * 3, "buffer_size sanity");
         using decayed_type = std::decay_t<F>;
+        constexpr bool can_inline = can_use_soo<decayed_type>();
+
+        // Oversized callables must never be placed in the inline buffer.
+        if constexpr (sizeof(decayed_type) > buffer_size) {
+            static_assert(!can_inline, "Inline buffer too small for callable");
+        }
+
+        // Treat null function pointers as empty targets.
+        if constexpr (std::is_pointer_v<decayed_type> && std::is_function_v<std::remove_pointer_t<decayed_type>>) {
+            if (f == nullptr) {
+                callable = nullptr;
+                inline_storage = false;
+                return;
+            }
+        }
         
-        if constexpr (can_use_soo<decayed_type>()) {
+        if constexpr (can_inline) {
             // Use small object optimization - construct directly in buffer
             auto* ptr = new (storage.buffer) inline_callable_impl<decayed_type>(std::forward<F>(f));
             callable = ptr;
+            inline_storage = true;
         } else {
             // Allocate on heap for large objects
             callable = new heap_callable_impl<decayed_type>(std::forward<F>(f));
+            inline_storage = false;
         }
     }
 
@@ -181,7 +194,8 @@ template <typename R, typename... Args> class move_only_function<R(Args...)> {
             reset();  // Clean up current state
             
             if (other.callable) {
-                if (other.is_inline()) {
+                inline_storage = other.inline_storage;
+                if (other.inline_storage) {
                     // Move inline object to our buffer
                     other.callable->move_to(storage.buffer);
                     callable = reinterpret_cast<callable_base*>(storage.buffer);
@@ -193,6 +207,8 @@ template <typename R, typename... Args> class move_only_function<R(Args...)> {
                     callable = other.callable;
                     other.callable = nullptr;
                 }
+            } else {
+                inline_storage = false;
             }
         }
         return *this;
@@ -217,64 +233,31 @@ template <typename R, typename... Args> class move_only_function<R(Args...)> {
     }
 
     R operator()(Args... args) const {
-        assert(callable && "callable is nullptr");
+        if (!callable) {
+            throw std::bad_function_call{};
+        }
         return callable->invoke(std::forward<Args>(args)...);
     }
 
     explicit operator bool() const noexcept { return callable != nullptr; }
 
+    // Non-standard helper for introspection/testing: true if callable lives in the inline buffer.
+    bool uses_inline_storage() const noexcept { return is_inline(); }
+
     // Member swap
     void swap(move_only_function &other) noexcept {
         if (this == &other) return;
-        
-        // Both inline: swap via temporary buffer
-        if (is_inline() && other.is_inline()) {
-            alignas(buffer_align) std::byte temp_buffer[buffer_size];
-            
-            // Move this to temp
-            callable->move_to(temp_buffer);
-            callable->destroy();
-            
-            // Move other to this
-            other.callable->move_to(storage.buffer);
-            callable = reinterpret_cast<callable_base*>(storage.buffer);
-            other.callable->destroy();
-            
-            // Move temp to other
-            auto* temp_callable = reinterpret_cast<callable_base*>(temp_buffer);
-            temp_callable->move_to(other.storage.buffer);
-            other.callable = reinterpret_cast<callable_base*>(other.storage.buffer);
-            temp_callable->destroy();
-        }
-        // One inline, one heap: need careful swap
-        else if (is_inline() && !other.is_inline()) {
-            // Save heap pointer
-            auto* heap_ptr = other.callable;
-            
-            // Move inline to other's buffer  
-            callable->move_to(other.storage.buffer);
-            other.callable = reinterpret_cast<callable_base*>(other.storage.buffer);
-            callable->destroy();
-            
-            // Set our pointer to heap
-            callable = heap_ptr;
-        }
-        else if (!is_inline() && other.is_inline()) {
-            // Save our heap pointer
-            auto* heap_ptr = callable;
-            
-            // Move other's inline to our buffer
-            other.callable->move_to(storage.buffer);
-            callable = reinterpret_cast<callable_base*>(storage.buffer);
-            other.callable->destroy();
-            
-            // Set other's pointer to heap
-            other.callable = heap_ptr;
-        }
-        // Both heap: simple pointer swap
-        else {
+
+        // Both heap-stored: swap pointers and flags
+        if (!inline_storage && !other.inline_storage) {
             std::swap(callable, other.callable);
+            return;
         }
+
+        // Fallback: use move-temporaries to handle inline storage safely
+        move_only_function tmp = std::move(other);
+        other = std::move(*this);
+        *this = std::move(tmp);
     }
 };
 

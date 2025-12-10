@@ -350,26 +350,27 @@ TEST_SUITE("Edge Cases") {
         // Small capture - should use SOO
         int x = 42;
         move_only_function<int()> small([x]{ return x; });
-        auto small_allocs = allocation_count;
+        auto small_inline = small.uses_inline_storage();
         
         // Medium capture - might use SOO
         int y = 100;
         double z = 3.14;
         move_only_function<int()> medium([x, y, z]{ return x + y + static_cast<int>(z); });
-        auto medium_allocs = allocation_count - small_allocs;
+        auto medium_inline = medium.uses_inline_storage();
         
         // Large capture - should use heap
         std::array<int, 100> arr{};
         arr[0] = 42;
         move_only_function<int()> large([arr]{ return arr[0]; });
-        auto large_allocs = allocation_count - small_allocs - medium_allocs;
+        auto large_inline = large.uses_inline_storage();
         
+        INFO("inline flags small=" << small_inline << " medium=" << medium_inline << " large=" << large_inline);
         CHECK(small() == 42);
         CHECK(medium() == 145);
         CHECK(large() == 42);
         
         // Large should definitely allocate
-        CHECK(large_allocs > 0);
+        CHECK_FALSE(large_inline);
         
         disable_tracking();
     }
